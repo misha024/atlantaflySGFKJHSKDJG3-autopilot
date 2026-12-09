@@ -1,0 +1,30 @@
+from contextlib import closing
+import json
+import os
+from urllib.request import urlopen
+from urllib.parse import urlsplit
+from websocket import create_connection
+def connect():
+    targets=json.load(urlopen(f"http://127.0.0.1:{int(os.environ['ATLANTA_DEBUG_PORT'])}/json/list",timeout=5))
+    candidates=[target for target in targets if urlsplit(target['url']).hostname=='atlanta-fly.com']
+    for target in candidates:
+        ws=create_connection(target['webSocketDebuggerUrl'],suppress_origin=True,timeout=4)
+        try:
+            if evaluate(ws,"document.visibilityState==='visible'"):
+                return ws
+        except (OSError, RuntimeError):
+            pass
+        ws.close()
+    raise RuntimeError('No visible Atlanta Fly WebView')
+
+def evaluate(ws, js):
+    ws.send(json.dumps(dict(id=1,method='Runtime.evaluate',params=dict(expression=js,returnByValue=True))))
+    while True:
+        response=json.loads(ws.recv())
+        if response.get('id')==1:
+            if 'exceptionDetails' in response.get('result',{}):
+                raise RuntimeError(response['result']['exceptionDetails'].get('text'))
+            return response['result']['result'].get('value')
+if __name__=='__main__':
+    with closing(connect()) as ws:
+        print(evaluate(ws,"[...document.scripts].filter(x=>x.src).map(x=>new URL(x.src).pathname)"))

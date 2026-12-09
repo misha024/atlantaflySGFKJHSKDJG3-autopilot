@@ -1,0 +1,33 @@
+name: Build desktop release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            name: windows-x64
+          - runner: macos-15
+            name: macos-arm64
+          - runner: macos-15-intel
+            name: macos-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r packaging/requirements-build.txt
+      - run: python packaging/build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AtlantaFly-${{ matrix.name }}
+          path: dist/releases/*
+          if-no-files-found: error
