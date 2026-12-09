@@ -78,14 +78,14 @@ def build(output, version):
         else:
             shutil.make_archive(str(archive.with_suffix('')), 'zip', work, name)
         sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
-        archive.with_suffix('.zip.sha256').write_text(f'{sha256}  {archive.name}\n', encoding='ascii')
+        archive.with_suffix('.zip.sha256').write_text(f'{sha256}  {archive.name}\n', encoding='ascii', newline='\n')
         print(archive)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/releases')
-    parser.add_argument('--version', default='v1.0.0')
+    parser.add_argument('--version', default='v1.0.1')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     build(args.output.resolve(), args.version)

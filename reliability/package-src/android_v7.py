@@ -1,6 +1,6 @@
 """Run the v7 flight controller in the visible Telegram Mini App."""
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 import itertools
 import json
 import os
@@ -13,8 +13,8 @@ import time
 
 from websocket import WebSocketTimeoutException
 
-from cdp import connect, evaluate
-from launch import find_server, forwarding, select_device
+from cdp import GameWebViewUnavailable, connect, evaluate
+from launch import TelegramWebViewUnavailable, find_server, forwarding, open_game, select_device
 from touch_bridge import TouchBridge
 
 RESOURCE_DIR = Path(__file__).resolve().parent
@@ -232,16 +232,37 @@ def capture(connection, path):
     path.write_bytes(screenshot)
 
 
-def connect_visible(stop):
-    deadline = time.monotonic() + 6
+@contextmanager
+def game_connection(adb, stop, report):
+    deadline = time.monotonic() + 25
+    reopen_after = time.monotonic() + 1
+    opened = False
     while True:
         check_stop(stop)
-        try:
-            return connect()
-        except (RuntimeError, OSError):
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(.25)
+        with ExitStack() as stack:
+            try:
+                port = stack.enter_context(forwarding(adb))
+                os.environ['ATLANTA_DEBUG_PORT'] = port
+                socket = stack.enter_context(closing(connect()))
+            except (GameWebViewUnavailable, TelegramWebViewUnavailable, OSError) as error:
+                if time.monotonic() >= deadline:
+                    if isinstance(error, OSError):
+                        raise RuntimeError('Нет соединения с WebView Telegram. Проверьте подключение Android.') from error
+                    raise
+                if not opened and time.monotonic() >= reopen_after:
+                    report(message='Открываю Atlanta Fly в Telegram…')
+                    open_game(adb)
+                    opened = True
+            else:
+                report(message='Жду загрузки Atlanta Fly…')
+                while not evaluate(socket, READY):
+                    check_stop(stop)
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('Atlanta Fly открыта, но не загрузилась. Проверьте интернет на Android и откройте Mini App заново.')
+                    time.sleep(.25)
+                yield socket
+                return
+        time.sleep(.25)
 
 
 def main(argv=None, *, report=lambda **fields: None, stop=None):
@@ -271,40 +292,36 @@ def main(argv=None, *, report=lambda **fields: None, stop=None):
     os.environ['ANDROID_SERIAL'] = serial
     if not args.select_mode:
         os.environ['ATLANTA_SCRCPY_SERVER'] = find_server()
-    with forwarding(['adb', '-s', serial]) as port:
-        os.environ['ATLANTA_DEBUG_PORT'] = port
-        with closing(connect_visible(stop)) as socket:
-            if not evaluate(socket, READY):
-                raise RuntimeError('Интерфейс Atlanta Fly не загрузился в Telegram')
-            if evaluate(socket, "Boolean(document.querySelector('.game__pause'))"):
-                raise RuntimeError('Откройте главный экран перед запуском новой серии')
-            if args.select_mode:
-                choose_mode(lambda expression: evaluate(socket, expression), args.mode, stop)
-                report(confirmed_mode=MODE_LABELS[args.mode])
-                print(f'Выбран режим «{MODE_LABELS[args.mode]}»', flush=True)
-                return 0
-            check_stop(stop)
-            touch = TouchBridge()
-            try:
-                connection = FlightConnection(socket, touch, stop)
-                connection.call('Runtime.addBinding', name='pilotInput')
-                output = Path(tempfile.mkdtemp(prefix='atlanta-android-v7-'))
-                print(f'Журнал и снимок: {output}', flush=True)
-                report(output=output)
-                best = 0
-                for attempt in itertools.count(1):
-                    status, measured = fly(connection, target, attempt, output, delays, args.mode, report)
-                    best = max(best, status['result'])
-                    print(f'Результат попытки {attempt} · {status["result"]} · лучший {best}', flush=True)
-                    report(result=status['result'], best=best)
-                    if status.get('reached'):
-                        print(f'Цель {target} достигнута. Снимок счётчика: {output / "counter.png"}', flush=True)
-                        return 0
-                    if args.mode == 'prize' or attempt == args.max_attempts:
-                        return 2
-                    delays = (delays + [sample for sample in measured if 1 <= sample <= 4])[-360:]
-            finally:
-                touch.close()
+    with game_connection(['adb', '-s', serial], stop, report) as socket:
+        if evaluate(socket, "Boolean(document.querySelector('.game__pause'))"):
+            raise RuntimeError('Откройте главный экран перед запуском новой серии')
+        if args.select_mode:
+            choose_mode(lambda expression: evaluate(socket, expression), args.mode, stop)
+            report(confirmed_mode=MODE_LABELS[args.mode])
+            print(f'Выбран режим «{MODE_LABELS[args.mode]}»', flush=True)
+            return 0
+        check_stop(stop)
+        touch = TouchBridge()
+        try:
+            connection = FlightConnection(socket, touch, stop)
+            connection.call('Runtime.addBinding', name='pilotInput')
+            output = Path(tempfile.mkdtemp(prefix='atlanta-android-v7-'))
+            print(f'Журнал и снимок: {output}', flush=True)
+            report(output=output)
+            best = 0
+            for attempt in itertools.count(1):
+                status, measured = fly(connection, target, attempt, output, delays, args.mode, report)
+                best = max(best, status['result'])
+                print(f'Результат попытки {attempt} · {status["result"]} · лучший {best}', flush=True)
+                report(result=status['result'], best=best)
+                if status.get('reached'):
+                    print(f'Цель {target} достигнута. Снимок счётчика: {output / "counter.png"}', flush=True)
+                    return 0
+                if args.mode == 'prize' or attempt == args.max_attempts:
+                    return 2
+                delays = (delays + [sample for sample in measured if 1 <= sample <= 4])[-360:]
+        finally:
+            touch.close()
 
 
 if __name__ == '__main__':

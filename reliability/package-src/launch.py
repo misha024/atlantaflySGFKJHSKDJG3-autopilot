@@ -30,14 +30,32 @@ def find_server():
             return str(Path(candidate).resolve())
     raise RuntimeError('Укажите путь к scrcpy-server 5.0.1 через ATLANTA_SCRCPY_SERVER')
 
+class TelegramWebViewUnavailable(RuntimeError):
+    pass
+
+
+TELEGRAM_PACKAGES = ('org.telegram.messenger.web', 'org.telegram.messenger')
+
+
+def open_game(adb):
+    for package in TELEGRAM_PACKAGES:
+        result = subprocess.run(adb + [
+            'shell', 'am start -a android.intent.action.VIEW '
+            f'-d "https://t.me/AtlantaVPN_bot/?startapp" -p {package}',
+        ], capture_output=True, text=True, timeout=5)
+        if result.returncode == 0 and 'Error' not in result.stdout + result.stderr:
+            return
+    raise RuntimeError('Установите Telegram на выбранном Android и войдите в аккаунт.')
+
+
 @contextmanager
 def forwarding(adb):
     sockets=subprocess.check_output(adb+['shell','cat','/proc/net/unix'],text=True)
-    for package in ('org.telegram.messenger.web','org.telegram.messenger'):
+    for package in TELEGRAM_PACKAGES:
         pid=subprocess.run(adb+['shell','pidof','-s',package],capture_output=True,text=True).stdout.strip()
         name='webview_devtools_remote_'+pid
         if pid.isdigit() and any(line.endswith('@'+name) for line in sockets.splitlines()):break
-    else:raise RuntimeError('Откройте Atlanta Fly в Telegram с включённым WebView debug')
+    else:raise TelegramWebViewUnavailable('Включите Enable WebView Debug в Telegram, затем закройте и снова откройте Atlanta Fly.')
     port=subprocess.check_output(adb+['forward','tcp:0','localabstract:'+name],text=True).strip()
     try:yield port
     finally:subprocess.run(adb+['forward','--remove','tcp:'+port],check=False)

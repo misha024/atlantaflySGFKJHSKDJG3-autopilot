@@ -159,6 +159,8 @@ class Panel:
             if 'score' in event:
                 self.score.set(f'{event["score"]} / {self.target.get().strip()}')
                 self.detail.set(f'Попытка {event["attempt"]}')
+            if 'message' in event:
+                self.status.set(event['message'])
             if 'confirmed_mode' in event:
                 self.status.set(f'Режим игры · {event["confirmed_mode"]}')
             if 'result' in event:

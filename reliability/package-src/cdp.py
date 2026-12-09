@@ -4,6 +4,10 @@ import os
 from urllib.request import urlopen
 from urllib.parse import urlsplit
 from websocket import create_connection
+class GameWebViewUnavailable(RuntimeError):
+    pass
+
+
 def connect():
     targets=json.load(urlopen(f"http://127.0.0.1:{int(os.environ['ATLANTA_DEBUG_PORT'])}/json/list",timeout=5))
     candidates=[target for target in targets if urlsplit(target['url']).hostname=='atlanta-fly.com']
@@ -15,7 +19,7 @@ def connect():
         except (OSError, RuntimeError):
             pass
         ws.close()
-    raise RuntimeError('No visible Atlanta Fly WebView')
+    raise GameWebViewUnavailable('Откройте Atlanta Fly поверх Telegram. Если появится подтверждение, нажмите Start в Telegram.')
 
 def evaluate(ws, js):
     ws.send(json.dumps(dict(id=1,method='Runtime.evaluate',params=dict(expression=js,returnByValue=True))))
