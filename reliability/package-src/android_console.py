@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from android_v7 import goal, main as flight
+from android_v7 import MAX_GOAL, goal, main as flight, uses_samsung_profile
 from launch import select_device
 
 CALIBRATION = Path(__file__).resolve().with_name('pixel8-calibration.json')
@@ -14,8 +14,9 @@ if not CALIBRATION.is_file():
 
 
 def screen(scrcpy, serial):
+    video = ['--max-size=1280', '--max-fps=30'] if uses_samsung_profile(serial) else ['--max-fps=60']
     return subprocess.Popen([
-        scrcpy, '--serial', serial, '--verbosity=warn', '--no-audio', '--video-buffer=0', '--max-fps=60',
+        scrcpy, '--serial', serial, '--verbosity=warn', '--no-audio', '--video-buffer=0', *video,
         '--window-height=760', '--window-title=Atlanta Fly · экран Android',
     ], start_new_session=True)
 
@@ -54,7 +55,7 @@ def main():
         print('После запуска смотрите полёт в окне, а счёт — здесь. Ctrl+C останавливает серию.')
         while True:
             try:
-                entry = input('\nЦель (1–5001, Enter для выхода): ').strip()
+                entry = input(f'\nЦель (1–{MAX_GOAL}, Enter для выхода): ').strip()
             except (EOFError, KeyboardInterrupt):
                 return
             if not entry:

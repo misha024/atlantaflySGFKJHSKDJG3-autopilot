@@ -1,5 +1,6 @@
 """Run the v7 flight controller in the visible Telegram Mini App."""
 import argparse
+import hashlib
 from contextlib import ExitStack, closing, contextmanager
 import itertools
 import json
@@ -18,9 +19,9 @@ from launch import TelegramWebViewUnavailable, find_server, forwarding, open_gam
 from touch_bridge import TouchBridge
 
 RESOURCE_DIR = Path(__file__).resolve().parent
-PILOT = RESOURCE_DIR / 'pilot.js'
+PILOT = RESOURCE_DIR / 'adaptive-arrival-intervals-pilot.js'
 if not PILOT.is_file():
-    PILOT = RESOURCE_DIR.parents[1] / 'dist/AtlantaFlyAuto-local-prebuild-v7/pilot.js'
+    PILOT = RESOURCE_DIR.parent / PILOT.name
 READY = "Boolean(document.querySelector('.home__hero,.game__field,button.action-button'))"
 RETRY = """(() => {
     const retry = [...document.querySelectorAll('button.action-button')]
@@ -51,12 +52,24 @@ MODE = """(() => {
     return find(document.querySelector('#app')?._vnode);
 })()"""
 STATUS = """(({running, score, frames, result, error, reached, mode}) =>
-    ({running, score, frames, result, error, reached, mode}))(window.__atlantaPilot)"""
+    ({running, score, frames, result, error, reached, mode,
+      home: Boolean(document.querySelector('.home__hero')) && !document.querySelector('.game__pause')}))(window.__atlantaPilot)"""
+
+
+MAX_GOAL = 10001
+SAMSUNG_SERIAL_SHA256 = '757b7106aa46814c0c809bdff2397bae72382ad08a3fe6f3e45af0dbaad4a2f0'
+SAMSUNG_FIRST_DELAY = 1
+SAMSUNG_LAST_DELAY = 4
+SAMSUNG_MAX_SAMPLE = 12
+
+
+def uses_samsung_profile(serial):
+    return hashlib.sha256(serial.encode()).hexdigest() == SAMSUNG_SERIAL_SHA256
 
 
 def goal(value):
-    if not re.fullmatch(r'[0-9]{1,4}', value) or not 1 <= int(value) <= 5001:
-        raise argparse.ArgumentTypeError('Введите целое число от 1 до 5001')
+    if not re.fullmatch(rf'[0-9]{{1,{len(str(MAX_GOAL))}}}', value) or not 1 <= int(value) <= MAX_GOAL:
+        raise argparse.ArgumentTypeError(f'Введите целое число от 1 до {MAX_GOAL}')
     return int(value)
 
 
@@ -127,14 +140,76 @@ class FlightConnection:
         return self.call('Runtime.evaluate', expression=expression, returnByValue=True)
 
 
-def android_pilot(target, delays, mode="free"):
+def apply_pilot_hooks(source, hooks):
+    for original, replacement in hooks.items():
+        if source.count(original) != 1:
+            raise RuntimeError('Исходник контроллера отличается от v7')
+        source = source.replace(original, replacement)
+    return source
+
+
+def pilot_source():
+    source = PILOT.read_text(encoding='utf-8')
+    cadence = (RESOURCE_DIR / 'cadence.js').read_text(encoding='utf-8')
+    return apply_pilot_hooks(source, {
+        'const cachedMargins = new Float64Array(LAST_DELAY);':
+            'const cachedMargins = new Float64Array(LAST_DELAY);\n    const cachedIntervals = new Int32Array(LAST_DELAY);',
+        'const room = new Float64Array(HORIZON + 1);':
+            f'const room = new Float64Array(HORIZON + 1);\n{cadence}',
+        'function heightBands(margin, spread, phase) {':
+            'function heightBands(margin, spread, phase, minInterval) {',
+        'if (cachedMargins[spread] === margin) return bands;':
+            'if (cachedMargins[spread] === margin && cachedIntervals[spread] === minInterval) return bands;',
+        'cachedMargins[spread] = margin;':
+            'cachedMargins[spread] = margin;\n        cachedIntervals[spread] = minInterval;',
+        'if (n < 4 + spread) continue;': 'if (n < minInterval + spread) continue;',
+        'function solve(y, velocity, margin, firstDelay, spread, phase) {':
+            'function solve(y, velocity, margin, firstDelay, spread, phase, minInterval = 4) {',
+        'const bands = heightBands(margin, spread, phase);': """const bands = heightBands(margin, spread, phase, minInterval);
+        const firstStep = minInterval > 4 && lastFlapFrame !== null
+            ? Math.max(0, lastFlapFrame + minInterval - frameIndex - firstDelay) : 0;
+        const firstWindowEnd = firstStep + firstDelay + spread;""",
+        'if (k >= firstDelay + spread) {': 'if (k >= firstWindowEnd) {',
+        'let plannedFrame = null;': 'let plannedFrame = null;\n    let lastFlapFrame = null;\n    let preferredFlapFrame = null;',
+        'if (flapped || (pending': """if (flapped) {
+                        lastFlapFrame = frameIndex - 1;
+                        preferredFlapFrame = lastFlapFrame + preferredFlapInterval(active, y, lastFlapFrame);
+                    }
+                    if (flapped || (pending""",
+        'for (let k = 0; k <= 64; k++) {': 'let k = 0;\n        for (; k <= 64; k++) {',
+        'return {step: bestStep, clearance: bestRoom, margin, spread};': """if (minInterval > 4 && preferredFlapFrame !== null && bestRoom >= 0) {
+            const preferredStep = preferredFlapFrame - frameIndex - firstDelay - spread / 2;
+            const lastStep = Math.min(k, 64) - firstDelay - spread;
+            const choice = chooseCadence(room, bestStep, bestRoom, firstStep, lastStep, firstDelay, spread, preferredStep);
+            return {...choice, margin, spread, minInterval};
+        }
+        return {step: bestStep, clearance: bestRoom, margin, spread};""",
+        'fillBounds(pipes);': """fillBounds(pipes);
+        const paced = solve(y, velocity, 6, 1, maxDelay - 1, phase, COMFORT_INTERVAL);
+        if (paced.clearance >= 0) return paced;
+        const relaxed = solve(y, velocity, 4, 1, maxDelay - 1, phase, SHORT_CORRECTION_INTERVAL);
+        if (relaxed.clearance >= 0) return relaxed;""",
+    })
+
+
+def samsung_pilot_source(source):
+    # Keep one reachable interval per tick to reduce work on the WebView's frame callback.
+    helpers = source.index('    function addBand(')
+    room = source.index('    const room =', helpers)
+    bands = source.index('    // Keep every connected interval', room)
+    solve = source.index('    function solve(', bands)
+    height_bands = (RESOURCE_DIR / 'samsung-height-bands.js').read_text(encoding='utf-8')
+    return source[:helpers] + source[room:bands] + height_bands + '\n' + source[solve:]
+
+
+def android_pilot(target, delays, mode="free", *, samsung=False):
     # Apply the Android hooks in memory so the released v7 build remains reproducible.
-    source = PILOT.read_text()
+    last_sample = SAMSUNG_MAX_SAMPLE if samsung else 4
     hooks = {
         'let maxDelay = 1;': f'let maxDelay = {max(delays, default=1)};',
         'state.responses.push([pending.ms, ms,': 'state.responses.push([pending.ms, performance.now(),',
         'let received = 0;': f'let received = {len(delays)};',
-        '[0, 1, 1, 1, 1];': f'{[0] + [1 + delays.count(i) for i in range(1, 5)]};',
+        '[0, 1, 1, 1, 1];': f'{[0] + [1 + delays.count(i) for i in range(1, last_sample + 1)]};',
         'if (score) state.score = Number(score.textContent.trim()) || 0;': f"""
             if (state.mode !== {json.dumps(mode)}) {{
                 state.mode = {MODE};
@@ -150,18 +225,51 @@ def android_pilot(target, delays, mode="free"):
             }}""",
         'if (!state.finish && fresh && !pending)': f"if (state.mode === {json.dumps(mode)} && !state.finish && fresh && !pending)",
     }
-    for original, replacement in hooks.items():
-        if source.count(original) != 1:
-            raise RuntimeError('Исходник контроллера отличается от v7')
-        source = source.replace(original, replacement)
-    return source
+    if not samsung:
+        return apply_pilot_hooks(pilot_source(), hooks)
+
+    hooks.update({
+        'const LAST_DELAY = 4;': f'const LAST_DELAY = {SAMSUNG_MAX_SAMPLE};',
+        'const LATENCY_WARMUP = 32;': '',
+        'let received = 0;': '',
+        'received++;': '',
+        'let maxDelay = 1;': f'const maxDelay = {SAMSUNG_LAST_DELAY};',
+        'maxDelay = Math.max(maxDelay, measuredDelay);': '',
+        'const delay = received < LATENCY_WARMUP\n                        ? LAST_DELAY : Math.min(LAST_DELAY, Math.max(2, maxDelay));':
+            'const delay = maxDelay;',
+        'solve(y, velocity, margin, 1, maxDelay - 1, phase)':
+            f'solve(y, velocity, margin, {SAMSUNG_FIRST_DELAY}, maxDelay - {SAMSUNG_FIRST_DELAY}, phase)',
+        'let first = 1; first <= maxDelay': f'let first = {SAMSUNG_FIRST_DELAY}; first <= maxDelay',
+        '[8, 4, 1, -3]': '[6, 0]',
+        '[0, -4, -8, -16]': '[-8]',
+        'for (const {first, spread} of candidates)': 'for (const {first, spread} of candidates.slice(0, 7))',
+        'const noteContact = event => {': '''const renderSheet = new CSSStyleSheet();
+    renderSheet.replaceSync(`
+        .flight-scene__panorama { filter: none !important; }
+        .flight-scene__particle, .flight-scene__snowfall { visibility: hidden !important; }
+        .flight-scene__pickup-ring { box-shadow: none !important; }
+    `);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, renderSheet];
+    const noteContact = event => {
+        if (pending && event.isTrusted && event.pointerType === 'touch') pending.contact = true;''',
+        "state.stop=()=>{state.running=false;document.removeEventListener('pointerdown',noteContact,true);};":
+            '''state.stop = () => {
+        state.running = false;
+        document.removeEventListener('pointerdown', noteContact, true);
+        document.adoptedStyleSheets = document.adoptedStyleSheets.filter(sheet => sheet !== renderSheet);
+    };''',
+        'if (flapped || (pending': 'if ((flapped && (!pending || pending.contact)) || (pending',
+        'if (flapped && pending) {': 'if (flapped && pending?.contact) {',
+    })
+    source = samsung_pilot_source(PILOT.read_text(encoding='utf-8'))
+    return apply_pilot_hooks(source, hooks)
 
 
-def fly(connection, target, attempt, output, delays, mode, report):
+def fly(connection, target, attempt, output, delays, mode, report, *, serial):
     stop = connection.stop
     connection.input_enabled = True
     try:
-        connection.js(android_pilot(target, delays, mode))
+        connection.js(android_pilot(target, delays, mode, samsung=uses_samsung_profile(serial)))
         retrying = mode == 'free' and attempt > 1 and connection.js(RETRY)
         if not retrying:
             choose_mode(connection.js, mode, connection.stop)
@@ -173,18 +281,13 @@ def fly(connection, target, attempt, output, delays, mode, report):
                 return true;
             }})()"""):
                 raise RuntimeError('Не удалось начать заезд в выбранном режиме')
-        deadline = time.monotonic() + 20
-        previous_frames = None
         highest = -1
         confirmed = False
         captured = False
-        while time.monotonic() < deadline:
+        while True:
             status = connection.js(STATUS)
             if status.get('error'):
                 raise RuntimeError(status['error'])
-            if status['frames'] != previous_frames:
-                deadline = time.monotonic() + 20
-                previous_frames = status['frames']
             if status['score'] > highest:
                 highest = status['score']
                 print(f'Попытка {attempt} · игровой счёт {highest}/{target}', flush=True)
@@ -197,11 +300,12 @@ def fly(connection, target, attempt, output, delays, mode, report):
             if status.get('reached') and not captured:
                 capture(connection, output / 'counter.png')
                 captured = True
-            if not status['running']:
-                if status.get('result') is None:
+            returned_home = mode == 'free' and confirmed and status['home']
+            if not status['running'] or returned_home:
+                if status.get('result') is None and not returned_home:
                     raise RuntimeError('Заезд завершился без игрового результата')
-                trace = connection.js("""(({responses, contacts, samples, course}) =>
-                    ({responses, contacts, samples, course}))(window.__atlantaPilot)""")
+                trace = connection.js("""(({responses, contacts, samples, course, planRoundTrips}) =>
+                    ({responses, contacts, samples, course, planRoundTrips}))(window.__atlantaPilot)""")
                 measured = [round(row[2] * 60) for row in trace['responses']]
                 observed_ms = [row[1] - row[0] for row in trace['responses']]
                 if observed_ms:
@@ -210,13 +314,12 @@ def fly(connection, target, attempt, output, delays, mode, report):
                           f'диапазон {min(observed_ms):.1f}–{max(observed_ms):.1f} мс '
                           f'({len(observed_ms)} измерений)', flush=True)
                 (output / f'{attempt}.json').write_text(json.dumps({
-                    'target': target, 'status': status, 'delay_ticks': measured, **trace
+                    'serial': serial, 'target': target, 'status': status, 'delay_ticks': measured, **trace
                 }))
-                if status.get('reached'):
+                if status.get('reached') and status.get('result') is not None:
                     capture(connection, output / 'result.png')
                 return status, measured
             connection.receive()
-        raise TimeoutError('20 секунд без новых кадров игры')
     finally:
         connection.input_enabled = False
         connection.stop = None
@@ -284,11 +387,12 @@ def main(argv=None, *, report=lambda **fields: None, stop=None):
         print(f'Цель принята: {target}', flush=True)
     if args.check_goal:
         return 0
+    serial = select_device(args.serial)
+    last_sample = SAMSUNG_MAX_SAMPLE if uses_samsung_profile(serial) else 4
     delays = []
     if args.calibration:
         samples = json.loads(args.calibration.read_text())['delay_ticks']
-        delays = [sample for sample in samples if type(sample) is int and 1 <= sample <= 4][-360:]
-    serial = select_device(args.serial)
+        delays = [sample for sample in samples if type(sample) is int and 1 <= sample <= last_sample][-360:]
     os.environ['ANDROID_SERIAL'] = serial
     if not args.select_mode:
         os.environ['ATLANTA_SCRCPY_SERVER'] = find_server()
@@ -310,16 +414,20 @@ def main(argv=None, *, report=lambda **fields: None, stop=None):
             report(output=output)
             best = 0
             for attempt in itertools.count(1):
-                status, measured = fly(connection, target, attempt, output, delays, args.mode, report)
-                best = max(best, status['result'])
-                print(f'Результат попытки {attempt} · {status["result"]} · лучший {best}', flush=True)
-                report(result=status['result'], best=best)
+                status, measured = fly(connection, target, attempt, output, delays, args.mode, report, serial=serial)
+                result = status['result']
+                if result is None:
+                    result = status['score']
+                    print(f'Игра вернулась на главный экран. Последний счёт · {result}', flush=True)
+                best = max(best, result)
+                print(f'Результат попытки {attempt} · {result} · лучший {best}', flush=True)
+                report(result=result, best=best)
                 if status.get('reached'):
                     print(f'Цель {target} достигнута. Снимок счётчика: {output / "counter.png"}', flush=True)
                     return 0
                 if args.mode == 'prize' or attempt == args.max_attempts:
                     return 2
-                delays = (delays + [sample for sample in measured if 1 <= sample <= 4])[-360:]
+                delays = (delays + [sample for sample in measured if 1 <= sample <= last_sample])[-360:]
         finally:
             touch.close()
 

@@ -53,7 +53,9 @@ def build(output, version):
             '--name', 'AtlantaFly', '--distpath', str(build_output),
             '--workpath', str(work / 'build'), '--specpath', str(work),
             '--osx-bundle-identifier', 'io.github.misha024.atlantafly',
-            '--add-data', f'{ROOT / "dist/AtlantaFlyAuto-local-prebuild-v7/pilot.js"}:.',
+            '--add-data', f'{ROOT / "reliability/adaptive-arrival-intervals-pilot.js"}:.',
+            '--add-data', f'{SOURCES / "cadence.js"}:.',
+            '--add-data', f'{SOURCES / "samsung-height-bands.js"}:.',
             '--add-data', f'{ROOT / "reliability/android-acceptance/pixel8-calibration.json"}:.',
             str(SOURCES / 'android_panel.py'),
         ], check=True, cwd=ROOT)
@@ -85,7 +87,7 @@ def build(output, version):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', type=Path, default=ROOT / 'dist/releases')
-    parser.add_argument('--version', default='v1.0.1')
+    parser.add_argument('--version', default='v1.0.10')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     build(args.output.resolve(), args.version)

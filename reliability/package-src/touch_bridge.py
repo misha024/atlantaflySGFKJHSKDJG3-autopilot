@@ -1,4 +1,5 @@
 import os
+import random
 import re
 import socket
 import struct
@@ -31,7 +32,10 @@ class TouchBridge:
             self.close()
             raise RuntimeError('No Android touch connection')
     def tap(self):
-        pos=(round(self.width*.49),round(self.height*.479),self.width,self.height)
+        # Cluster contacts around a right thumb and stay clear of screen edges.
+        x = round(self.width * random.triangular(.62, .89, .77))
+        y = round(self.height * random.triangular(.60, .81, .73))
+        pos = (x, y, self.width, self.height)
         down=struct.pack('>BBQiiHHHII',2,0,0,*pos,65535,0,0)
         up=struct.pack('>BBQiiHHHII',2,1,0,*pos,0,0,0)
         self.control.sendall(down+up)

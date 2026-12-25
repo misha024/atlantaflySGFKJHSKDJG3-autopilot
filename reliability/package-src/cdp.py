@@ -21,14 +21,24 @@ def connect():
         ws.close()
     raise GameWebViewUnavailable('Откройте Atlanta Fly поверх Telegram. Если появится подтверждение, нажмите Start в Telegram.')
 
-def evaluate(ws, js):
-    ws.send(json.dumps(dict(id=1,method='Runtime.evaluate',params=dict(expression=js,returnByValue=True))))
+def command(ws, method, **params):
+    ws.send(json.dumps(dict(id=1, method=method, params=params)))
     while True:
-        response=json.loads(ws.recv())
-        if response.get('id')==1:
-            if 'exceptionDetails' in response.get('result',{}):
-                raise RuntimeError(response['result']['exceptionDetails'].get('text'))
-            return response['result']['result'].get('value')
+        response = json.loads(ws.recv())
+        if response.get('id') != 1:
+            continue
+        if 'error' in response:
+            raise RuntimeError(f'{method}: {response["error"]["message"]}')
+        return response.get('result', {})
+
+
+def evaluate(ws, js):
+    result = command(ws, 'Runtime.evaluate', expression=js, returnByValue=True)
+    if 'exceptionDetails' in result:
+        raise RuntimeError(result['exceptionDetails'].get('text'))
+    return result['result'].get('value')
+
+
 if __name__=='__main__':
     with closing(connect()) as ws:
         print(evaluate(ws,"[...document.scripts].filter(x=>x.src).map(x=>new URL(x.src).pathname)"))

@@ -11,7 +11,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from android_console import CALIBRATION, device_calibration, screen
-from android_v7 import MODE_LABELS, PILOT, android_pilot, goal, main as flight
+from android_v7 import MAX_GOAL, MODE_LABELS, PILOT, android_pilot, goal, main as flight
 from launch import find_server
 
 
@@ -52,7 +52,7 @@ class Panel:
         self.modes.grid(row=2, column=1, sticky='ew', padx=8)
         self.apply_button = ttk.Button(body, text='Выбрать в игре', command=lambda: self.start(select=True))
         self.apply_button.grid(row=2, column=2, sticky='ew')
-        ttk.Label(body, text='Цель (1–5001)').grid(row=3, column=0, sticky='w', pady=8)
+        ttk.Label(body, text=f'Цель (1–{MAX_GOAL})').grid(row=3, column=0, sticky='w', pady=8)
         self.goal_field = ttk.Entry(body, textvariable=self.target)
         self.goal_field.grid(row=3, column=1, columnspan=2, sticky='ew', padx=(8, 0))
 
@@ -228,8 +228,9 @@ def configure_bundled_tools():
 
 def smoke_test():
     assert PILOT.is_file() and CALIBRATION.is_file()
-    assert goal('5001') == 5001
-    assert 'window.__atlantaPilot' in android_pilot(3, [2, 3])
+    assert goal('10001') == 10001
+    assert 'function chooseCadence' in android_pilot(3, [2, 3])
+    assert 'document.adoptedStyleSheets' in android_pilot(3, [2, 3], samsung=True)
     tk.Tcl().eval('info patchlevel')
     for tool in ('adb', 'scrcpy'):
         subprocess.run([tool, '--version' if tool == 'scrcpy' else 'version'],
